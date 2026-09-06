@@ -1,3 +1,6 @@
+use std::sync::mpsc;
+
+use crate::audio::types::AudioFrame;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,8 +28,12 @@ pub trait AudioCapture: Send + Sync {
     fn init(&mut self) -> Result<(), Box<dyn std::error::Error>>;
     fn devices(&self) -> Vec<AudioDevice>;
     fn is_running(&self) -> bool;
-    /// Starts capture and updates the live RMS readings.
-    fn start(&mut self) -> Result<(), Box<dyn std::error::Error>>;
+    /// Starts capture and updates the live RMS readings. When `frames` is
+    /// provided, each captured block is also sent to the speech/meeting pipeline.
+    fn start(
+        &mut self,
+        frames: Option<mpsc::SyncSender<AudioFrame>>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
     fn stop(&mut self) -> Result<(), Box<dyn std::error::Error>>;
     fn get_levels(&self) -> AudioLevels;
 }

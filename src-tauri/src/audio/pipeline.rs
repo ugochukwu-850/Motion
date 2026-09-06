@@ -1,13 +1,18 @@
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use crate::audio::buffer::RollingBuffer;
 use crate::audio::router::{AudioRouter, FrameHandler};
+use crate::audio::session::create_session_recorder;
+use crate::audio::transcription::{create_transcription_handler, load_whisper_model};
 use crate::audio::types::AudioFrame;
 use crate::audio_capture::types::AudioSource;
 use crate::detection::activity::ActivityDetector;
 use crate::detection::meeting::{MeetingConfig, MeetingDetector, MeetingSnapshot};
 use crate::detection::vad;
+use dirs;
+use whisper_rs::{WhisperContext, WhisperContextParameters};
 
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct SourceStatus {
@@ -58,7 +63,7 @@ fn rms_of(samples: &[f32]) -> f32 {
 struct SourcePipeline {
     activity: ActivityDetector,
     vad: Box<dyn vad::VoiceActivityDetector>,
-    buffer: RollingBuffer,
+    buffer: Arc<Mutex<RollingBuffer>>,
     level: f32,
     meeting: Arc<Mutex<MeetingDetector>>,
     status: Arc<Mutex<PipelineStatus>>,
@@ -67,13 +72,14 @@ struct SourcePipeline {
 impl SourcePipeline {
     fn new(
         source: AudioSource,
+        buffer: Arc<Mutex<RollingBuffer>>,
         meeting: Arc<Mutex<MeetingDetector>>,
         status: Arc<Mutex<PipelineStatus>>,
     ) -> Self {
         Self {
             activity: ActivityDetector::new(source),
             vad: vad::default_vad(source),
-            buffer: RollingBuffer::new(48_000, 30_000),
+            buffer,
             level: 0.0,
             meeting,
             status,
@@ -108,7 +114,7 @@ impl FrameHandler for SourcePipeline {
             tracing::debug!(?source, score = vad_result.score, "VAD speech");
         }
 
-        self.buffer.push(&mono_frame.samples);
+        self.buffer.lock().unwrap().push(&mono_frame.samples);
         self.level = self.level * 0.7 + activity.level * 0.3;
 
         let mut meeting = self.meeting.lock().unwrap();
@@ -126,7 +132,7 @@ impl FrameHandler for SourcePipeline {
             source_status.level = self.level;
             source_status.active = activity.active;
             source_status.speech = vad_result.speech;
-            source_status.buffer_ms = self.buffer.len_ms();
+            source_status.buffer_ms = self.buffer.lock().unwrap().len_ms();
             source_status.frames_received = source_status.frames_received.saturating_add(1);
             status.meeting = meeting_status;
         }
@@ -136,12 +142,30 @@ impl FrameHandler for SourcePipeline {
 pub fn run_pipeline(rx: Receiver<AudioFrame>, status: Arc<Mutex<PipelineStatus>>) {
     tracing::info!("run_pipeline starting");
     let meeting = Arc::new(Mutex::new(MeetingDetector::new(MeetingConfig::default())));
+    let meeting_snapshot = Arc::new(Mutex::new(MeetingSnapshot::default()));
+
+    let mic_buffer = Arc::new(Mutex::new(RollingBuffer::new(48_000, 30_000)));
+    let speaker_buffer = Arc::new(Mutex::new(RollingBuffer::new(48_000, 30_000)));
+
+    let whisper = match load_whisper_model(&get_model_path()) {
+        Ok(w) => {
+            tracing::info!("Whisper model loaded");
+            w
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "Failed to load Whisper model, transcription disabled");
+            Arc::new(Mutex::new(
+                WhisperContext::new_with_params("", WhisperContextParameters::default()).unwrap()
+            ))
+        }
+    };
 
     let mut router = AudioRouter::new();
     router.add_handler(
         AudioSource::Microphone,
         Box::new(SourcePipeline::new(
             AudioSource::Microphone,
+            mic_buffer.clone(),
             meeting.clone(),
             status.clone(),
         )),
@@ -150,9 +174,38 @@ pub fn run_pipeline(rx: Receiver<AudioFrame>, status: Arc<Mutex<PipelineStatus>>
         AudioSource::SystemOutput,
         Box::new(SourcePipeline::new(
             AudioSource::SystemOutput,
+            speaker_buffer.clone(),
             meeting.clone(),
             status.clone(),
         )),
+    );
+
+    router.add_handler(
+        AudioSource::Microphone,
+        create_session_recorder(
+            mic_buffer.clone(),
+            speaker_buffer.clone(),
+            meeting_snapshot.clone(),
+            status.clone(),
+        ),
+    );
+    router.add_handler(
+        AudioSource::SystemOutput,
+        create_session_recorder(
+            mic_buffer.clone(),
+            speaker_buffer.clone(),
+            meeting_snapshot.clone(),
+            status.clone(),
+        ),
+    );
+
+    router.add_handler(
+        AudioSource::Microphone,
+        create_transcription_handler(whisper.clone(), meeting_snapshot.clone()),
+    );
+    router.add_handler(
+        AudioSource::SystemOutput,
+        create_transcription_handler(whisper, meeting_snapshot),
     );
 
     let mut count = 0u64;
@@ -164,4 +217,17 @@ pub fn run_pipeline(rx: Receiver<AudioFrame>, status: Arc<Mutex<PipelineStatus>>
         router.route(&frame);
     }
     tracing::info!(count, "run_pipeline ended");
+}
+
+fn get_model_path() -> String {
+    std::env::var("WHISPER_MODEL_PATH")
+        .unwrap_or_else(|_| {
+            dirs::data_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("motion")
+                .join("models")
+                .join("ggml-base.bin")
+                .to_string_lossy()
+                .to_string()
+        })
 }

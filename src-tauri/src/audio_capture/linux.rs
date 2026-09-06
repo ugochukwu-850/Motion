@@ -1,4 +1,5 @@
 use super::types::{AudioCapture, AudioDevice, AudioLevels, AudioSource};
+use crate::audio::types::{now_ms, AudioFrame};
 use pipewire as pw;
 use pw::properties::properties;
 use pw::spa::param::format::{MediaSubtype, MediaType};
@@ -19,6 +20,7 @@ struct SharedState {
     stop: Arc<AtomicBool>,
     mic_frames_seen: Arc<AtomicU64>,
     speaker_frames_seen: Arc<AtomicU64>,
+    frame_tx: Option<mpsc::SyncSender<AudioFrame>>,
 }
 
 impl Clone for SharedState {
@@ -29,18 +31,20 @@ impl Clone for SharedState {
             stop: self.stop.clone(),
             mic_frames_seen: self.mic_frames_seen.clone(),
             speaker_frames_seen: self.speaker_frames_seen.clone(),
+            frame_tx: self.frame_tx.clone(),
         }
     }
 }
 
 impl SharedState {
-    fn new() -> Self {
+    fn new(frame_tx: Option<mpsc::SyncSender<AudioFrame>>) -> Self {
         Self {
             mic: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             speaker: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             stop: Arc::new(AtomicBool::new(false)),
             mic_frames_seen: Arc::new(AtomicU64::new(0)),
             speaker_frames_seen: Arc::new(AtomicU64::new(0)),
+            frame_tx,
         }
     }
 
@@ -57,23 +61,27 @@ struct StreamContext {
     level: LevelCell,
     source: AudioSource,
     frames_seen: Arc<AtomicU64>,
+    frame_tx: Option<mpsc::SyncSender<AudioFrame>>,
+    sample_rate: AtomicU32,
+    channels: AtomicU32,
 }
 
-fn rms_into(cell: &LevelCell, bytes: &[u8]) {
-    let mut sum = 0.0_f32;
-    let mut count = 0usize;
-    for chunk in bytes.chunks_exact(mem::size_of::<f32>()) {
-        let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        if sample.is_finite() {
-            sum += sample * sample;
-            count += 1;
-        }
+fn samples_from_bytes(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(mem::size_of::<f32>())
+        .filter_map(|chunk| {
+            let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            sample.is_finite().then_some(sample)
+        })
+        .collect()
+}
+fn rms_into(cell: &LevelCell, samples: &[f32]) {
+    if samples.is_empty() {
+        cell.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        return;
     }
-    let rms = if count == 0 {
-        0.0
-    } else {
-        (sum / count as f32).sqrt()
-    };
+    let sum = samples.iter().map(|sample| sample * sample).sum::<f32>();
+    let rms = (sum / samples.len() as f32).sqrt();
     cell.store(rms.to_bits(), Ordering::Relaxed);
 }
 
@@ -160,6 +168,8 @@ fn create_capture_stream(
 
             let mut info = pw::spa::param::audio::AudioInfoRaw::new();
             if info.parse(param).is_ok() {
+                ctx.sample_rate.store(info.rate(), Ordering::Relaxed);
+                ctx.channels.store(info.channels() as u32, Ordering::Relaxed);
                 tracing::info!(
                     ?ctx.source,
                     rate = info.rate(),
@@ -182,11 +192,25 @@ fn create_capture_stream(
                 }
                 if let Some(samples) = data.data() {
                     let bytes = &samples[..size.min(samples.len())];
+                    let parsed = samples_from_bytes(bytes);
 
                     // Keep the callback intentionally small and RT-safe:
                     // compute the current RMS value and return the PipeWire
                     // buffer immediately.
-                    rms_into(&ctx.level, bytes);
+                    rms_into(&ctx.level, &parsed);
+                    if let Some(tx) = &ctx.frame_tx {
+                        if !parsed.is_empty() {
+                            let frame = AudioFrame {
+                                source: ctx.source,
+                                samples: parsed,
+                                sample_rate: ctx.sample_rate.load(Ordering::Relaxed).max(1),
+                                channels: ctx.channels.load(Ordering::Relaxed).max(1),
+                                timestamp_ms: now_ms(),
+                            };
+                            let _ = tx.try_send(frame);
+                        }
+                    }
+
                     let frame_number = ctx.frames_seen.fetch_add(1, Ordering::Relaxed) + 1;
                     if frame_number == 1 {
                         tracing::info!(?ctx.source, rms = SharedState::load(&ctx.level), "first audio frame received");
@@ -242,11 +266,17 @@ fn run_capture(state: SharedState, ready: mpsc::Sender<Result<(), String>>) {
             level: state.mic.clone(),
             source: AudioSource::Microphone,
             frames_seen: state.mic_frames_seen.clone(),
+            frame_tx: state.frame_tx.clone(),
+            sample_rate: AtomicU32::new(48_000),
+            channels: AtomicU32::new(2),
         };
         let speaker_ctx = StreamContext {
             level: state.speaker.clone(),
             source: AudioSource::SystemOutput,
             frames_seen: state.speaker_frames_seen.clone(),
+            frame_tx: state.frame_tx.clone(),
+            sample_rate: AtomicU32::new(48_000),
+            channels: AtomicU32::new(2),
         };
 
         tracing::info!("creating mic stream");
@@ -452,14 +482,17 @@ impl AudioCapture for LinuxAudioCapture {
         self.running
     }
 
-    fn start(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+    fn start(
+        &mut self,
+        frames: Option<mpsc::SyncSender<AudioFrame>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("LinuxAudioCapture::start");
         if self.running {
             tracing::info!("already running");
             return Ok(());
         }
 
-        let levels = SharedState::new();
+        let levels = SharedState::new(frames);
         let (tx, rx) = mpsc::channel::<Result<(), String>>();
 
         let thread_levels = levels.clone();

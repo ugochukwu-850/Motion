@@ -2,16 +2,49 @@ mod audio;
 mod audio_capture;
 mod detection;
 
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use tauri::{Emitter, Manager};
 use tauri::State;
 
-use audio::pipeline::PipelineStatus;
+use audio::index::TranscriptIndex;
+use audio::llm::{answer_question, index_all_sessions, MeetingAskResponse};
+use audio::pipeline::{run_pipeline, PipelineStatus};
 use audio_capture::capture::create_audio_capture;
 use audio_capture::types::{AudioCapture, AudioDevice, AudioLevels};
+
+#[derive(Clone, serde::Serialize)]
+struct StatusEvent {
+    microphone_level: f32,
+    microphone_active: bool,
+    system_output_level: f32,
+    system_output_active: bool,
+    meeting_phase: String,
+    meeting_confidence: f32,
+    meeting_started_at: Option<u64>,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[allow(dead_code)]
+struct SessionStarted {
+    session_id: String,
+    timestamp: u64,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[allow(dead_code)]
+struct SessionEnded {
+    session_id: String,
+    timestamp: u64,
+}
 
 struct AudioState {
     capture: Mutex<Box<dyn AudioCapture>>,
     status: Arc<Mutex<PipelineStatus>>,
+    frame_tx: Mutex<Option<mpsc::SyncSender<audio::types::AudioFrame>>>,
+    pipeline_thread: Mutex<Option<JoinHandle<()>>>,
+    transcript_index: Arc<Mutex<TranscriptIndex>>,
 }
 
 #[tauri::command]
@@ -30,16 +63,28 @@ fn audio_start(state: State<'_, AudioState>) -> Result<(), String> {
         return Ok(());
     }
 
+    let (frame_tx, frame_rx) = mpsc::sync_channel(512);
+    let status = state.status.clone();
+    let pipeline_thread = std::thread::Builder::new()
+        .name("motion-audio-pipeline".to_string())
+        .spawn(move || run_pipeline(frame_rx, status))
+        .map_err(|e| e.to_string())?;
+
     tracing::info!("calling capture.start");
-    match capture.start() {
-        Ok(()) => tracing::info!("capture.start succeeded"),
+    match capture.start(Some(frame_tx.clone())) {
+        Ok(()) => {
+            tracing::info!("capture.start succeeded");
+            *state.frame_tx.lock().unwrap() = Some(frame_tx);
+            *state.pipeline_thread.lock().unwrap() = Some(pipeline_thread);
+            Ok(())
+        }
         Err(e) => {
             tracing::error!(error = %e, "capture.start FAILED");
-            return Err(e.to_string());
+            drop(frame_tx);
+            let _ = pipeline_thread.join();
+            Err(e.to_string())
         }
     }
-
-    Ok(())
 }
 
 #[tauri::command]
@@ -50,6 +95,11 @@ fn audio_stop(state: State<'_, AudioState>) -> Result<(), String> {
         tracing::error!(error = %e, "capture.stop FAILED");
         e.to_string()
     });
+
+    *state.frame_tx.lock().unwrap() = None;
+    if let Some(handle) = state.pipeline_thread.lock().unwrap().take() {
+        let _ = handle.join();
+    }
     *state.status.lock().unwrap() = PipelineStatus::default();
     result
 }
@@ -68,8 +118,6 @@ fn audio_get_status(state: State<'_, AudioState>) -> PipelineStatus {
     };
 
     let mut status = state.status.lock().unwrap().clone();
-    // The capture callback reports direct RMS for every PipeWire block. This
-    // is deliberately independent of the optional speech-detection pipeline.
     const ACTIVE_RMS: f32 = 0.003;
     status.microphone.level = levels.microphone;
     status.microphone.active = levels.microphone >= ACTIVE_RMS;
@@ -78,6 +126,20 @@ fn audio_get_status(state: State<'_, AudioState>) -> PipelineStatus {
     status.system_output.active = levels.system_output >= ACTIVE_RMS;
     status.system_output.frames_received = levels.system_output_frames;
     status
+}
+
+#[tauri::command]
+fn meeting_ask(
+    state: State<'_, AudioState>,
+    question: String,
+    session_id: Option<String>,
+) -> Result<MeetingAskResponse, String> {
+    answer_question(&state.transcript_index, session_id.as_deref(), &question)
+}
+
+#[tauri::command]
+fn meeting_index(state: State<'_, AudioState>) -> Result<usize, String> {
+    index_all_sessions(&state.transcript_index)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -104,12 +166,25 @@ pub fn run() {
         }
     }
 
+    let transcript_index = audio::index::create_index()
+        .map(|idx| {
+            tracing::info!("Transcript index created");
+            idx
+        })
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "Failed to create transcript index");
+            Arc::new(Mutex::new(TranscriptIndex::new().unwrap()))
+        });
+
     tracing::info!("tauri builder starting");
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AudioState {
             capture: Mutex::new(capture),
             status: Arc::new(Mutex::new(PipelineStatus::default())),
+            frame_tx: Mutex::new(None),
+            pipeline_thread: Mutex::new(None),
+            transcript_index,
         })
         .invoke_handler(tauri::generate_handler![
             audio_list_devices,
@@ -117,7 +192,36 @@ pub fn run() {
             audio_stop,
             audio_get_levels,
             audio_get_status,
+            meeting_ask,
+            meeting_index,
         ])
+        .setup(|app| {
+            if let Some(main_window) = app.get_webview_window("main") {
+                let window = main_window.clone();
+                let state = app.state::<AudioState>();
+                let status = state.status.clone();
+
+                let _handle = std::thread::spawn(move || {
+                    tracing::info!("Background status emitter starting");
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(1000));
+                        if let Ok(status) = status.lock() {
+                            let event = StatusEvent {
+                                microphone_level: status.microphone.level,
+                                microphone_active: status.microphone.active,
+                                system_output_level: status.system_output.level,
+                                system_output_active: status.system_output.active,
+                                meeting_phase: format!("{:?}", status.meeting.phase).to_lowercase(),
+                                meeting_confidence: status.meeting.confidence,
+                                meeting_started_at: status.meeting.started_at_ms,
+                            };
+                            let _ = window.emit("status-update", &event);
+                        }
+                    }
+                });
+            }
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

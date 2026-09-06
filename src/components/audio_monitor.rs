@@ -148,19 +148,12 @@ pub fn AudioMonitor() -> impl IntoView {
 
     let poll = Closure::wrap(Box::new(move || {
         spawn_local(async move {
-            match audio::get_levels().await {
-                Ok(levels) => {
-                    status.set(AudioStatus {
-                        microphone: live_source_status(levels.microphone, levels.microphone_frames),
-                        system_output: live_source_status(
-                            levels.system_output,
-                            levels.system_output_frames,
-                        ),
-                        meeting: MeetingSnapshot::default(),
-                    });
+            match audio::get_status().await {
+                Ok(audio_status) => {
+                    status.set(audio_status);
                     error.set(None);
                 }
-                Err(e) => error.set(Some(format!("Unable to read audio levels: {e}"))),
+                Err(e) => error.set(Some(format!("Unable to read audio: {e}"))),
             }
         });
     }) as Box<dyn FnMut()>);
